@@ -42,7 +42,8 @@ aws-memo/
 │   └── s3.yml             # S3・CloudFront
 ├── .github/workflows/
 │   ├── frontend.yml       # S3へのデプロイ
-│   └── backend.yml        # ECR→ECSへのデプロイ
+│   ├── backend.yml        # ECR→ECSへのデプロイ
+│   └── branch-policy.yml  # PR の向きとブランチ名の検査
 ├── docker-compose.yml     # ローカル開発環境
 ├── .env.example           # 環境変数サンプル
 └── docs/images/           # README の画像（アーキテクチャ構成図）
@@ -82,7 +83,6 @@ docker compose up --build
 | `COGNITO_USER_POOL_ID` | Cognito User Pool ID（フロントエンド・バックエンドの両方で使用） | `ap-northeast-1_XXXXXXXXX` |
 | `COGNITO_CLIENT_ID` | Cognito アプリクライアント ID（フロントエンド・バックエンドの両方で使用） | `XXXXXXXXXXXXXXXXXXXXXXXXXX` |
 | `COGNITO_REGION` | Cognito のリージョン | `ap-northeast-1` |
-| `POSTGRES_PASSWORD` | ローカル DB のパスワード（現状 `docker-compose.yml` では固定値 `postgres` を使っており未参照） | `postgres` |
 
 #### テスト
 
@@ -147,7 +147,6 @@ aws ecs update-service --cluster aws-memo-cluster --service aws-memo-service \
 # ビルド
 VITE_COGNITO_USER_POOL_ID=<user-pool-id> \
 VITE_COGNITO_CLIENT_ID=<client-id> \
-VITE_API_BASE_URL=http://<alb-dns> \
 npm run build --prefix frontend
 
 # S3 へアップロード
@@ -167,7 +166,6 @@ aws cloudfront create-invalidation --distribution-id <distribution-id> --paths "
 | `AWS_SECRET_ACCESS_KEY` | AWS シークレットキー |
 | `COGNITO_USER_POOL_ID` | Cognito User Pool ID |
 | `COGNITO_CLIENT_ID` | Cognito Client ID |
-| `API_BASE_URL` | ALB の DNS 名（`http://...`） |
 | `ECR_URI` | ECR リポジトリ URI |
 | `ECS_CLUSTER` | ECS クラスター名 |
 | `ECS_SERVICE` | ECS サービス名 |
@@ -183,9 +181,17 @@ curl http://<alb-dns>/health
 
 ## CI/CD フロー
 
-- `main` ブランチへの push で自動デプロイ（手動実行も可）
-- `backend/` 配下の変更 → ECR にイメージ push → ECS タスク更新
-- `frontend/` 配下の変更 → S3 にビルド成果物を sync → CloudFront キャッシュ削除
+作業ブランチ（`feature/*`・`fix/*`）から `develop` へ PR を出し、`develop` から `main` への PR でリリースする。`main` と `develop` へは PR 経由でしか入れられず、テストと `branch-policy` が通らない PR はマージできない（GitHub のルールセット）。
+
+| きっかけ | 実行される内容 |
+|---|---|
+| `main`・`develop` 向けの PR | バックエンドの pytest、フロントエンドのビルド（`frontend/` 配下の変更時）、PR の向きとブランチ名の検査 |
+| `main` への push（`backend/` 配下の変更） | pytest → ECR にイメージ push → ECS タスク更新 |
+| `main` への push（`frontend/` 配下の変更） | ビルド → S3 にビルド成果物を sync → CloudFront キャッシュ削除 |
+
+デプロイは手動実行もできる（`main` を選んだときだけ）。
+
+> 現在は費用を止めるため AWS のリソースを削除しており、`main` への push でのデプロイは失敗する。テストは AWS なしで実行できる。
 
 ## ライセンス
 

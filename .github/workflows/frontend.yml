@@ -40,7 +40,6 @@ jobs:
         env:
           VITE_COGNITO_USER_POOL_ID: ${{ secrets.COGNITO_USER_POOL_ID }}
           VITE_COGNITO_CLIENT_ID: ${{ secrets.COGNITO_CLIENT_ID }}
-          VITE_API_BASE_URL: ${{ secrets.API_BASE_URL }}
 
       # ここから下はデプロイ。PR ではビルドの確認だけ行い、デプロイしない。手動実行でも main 以外はデプロイしない
       - name: Configure AWS credentials
