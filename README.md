@@ -9,6 +9,16 @@ Markdown で書けるシンプルなメモアプリ。
 - メモを「下書き」「投稿済み」で管理し、一覧で絞り込み
 - 自分のメモだけが見える（ユーザーごとにデータを分離）
 
+## スクリーンショット
+
+メモ一覧（下書き・投稿済みで絞り込み）
+
+![メモ一覧](./docs/images/screenshot-list.png)
+
+メモの編集（左で Markdown を書き、右でプレビュー）
+
+![メモの編集](./docs/images/screenshot-editor.png)
+
 ## 技術スタック
 
 | レイヤー | 技術 | バージョン |
@@ -46,7 +56,7 @@ aws-memo/
 │   └── branch-policy.yml  # PR の向きとブランチ名の検査
 ├── docker-compose.yml     # ローカル開発環境
 ├── .env.example           # 環境変数サンプル
-└── docs/images/           # README の画像（アーキテクチャ構成図）
+└── docs/images/           # README の画像（構成図・スクリーンショット）
 ```
 
 ## 必要な環境
