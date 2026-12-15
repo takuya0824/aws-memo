@@ -1,0 +1,124 @@
+name: Deploy frontend
+
+# PR では frontend/ を変えたときだけビルドする。リリース PR（develop → main）は develop への PR で確認済みなので実行しない。
+# main への push ではビルドのあとにデプロイする。変数 AWS_DEPLOY_ROLE_ARN がないときはデプロイをスキップする
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-frontend.yml"
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-frontend.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-1
+  COGNITO_STACK: aws-memo-cognito
+  S3_STACK: aws-memo-s3
+
+jobs:
+  # ビルドできるかを確かめる（Cognito の ID は入れない）
+  build:
+    if: github.head_ref != 'develop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+        working-directory: ./frontend
+
+      - run: npm run build
+        working-directory: ./frontend
+
+  # ビルドに入れる Cognito の ID を、cognito スタックの出力から取り出す
+  cognito-config:
+    needs: build
+    # PR（ref が refs/pull/...）と main 以外での手動実行では、ビルドだけ行いデプロイしない
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    # リポジトリは公開していて、ログは誰でも読める。アカウント ID は変数 AWS_DEPLOY_ROLE_ARN やバケット名に含まれ、
+    # 変数はログで伏せられない。ID を Secret にも登録して参照すると、ログのどこに出ても *** に置き換わる（値は使わない）
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    outputs:
+      user-pool-id: ${{ steps.cognito.outputs.user-pool-id }}
+      client-id: ${{ steps.cognito.outputs.client-id }}
+    steps:
+      - name: Secret の AWS_ACCOUNT_ID が登録されているか確かめる
+        run: |
+          if [ -z "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::Secret の AWS_ACCOUNT_ID が未登録です。ログにアカウント ID が出るので、登録してから実行してください（README の「GitHub Actions の変数と Secret の設定」）"
+            exit 1
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: cognito
+        run: |
+          outputs=$(aws cloudformation describe-stacks --stack-name "$COGNITO_STACK" \
+            --query 'Stacks[0].Outputs[?OutputKey==`UserPoolId` || OutputKey==`UserPoolClientId`].[OutputKey,OutputValue]' \
+            --output text)
+          echo "user-pool-id=$(echo "$outputs" | awk '$1=="UserPoolId"{print $2}')" >> "$GITHUB_OUTPUT"
+          echo "client-id=$(echo "$outputs" | awk '$1=="UserPoolClientId"{print $2}')" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: cognito-config
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }} # ログでアカウント ID を伏せるために参照する（値は使わない）
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # ビルドは AWS にログインする前に済ませる（依存パッケージのスクリプトから、AWS の認証情報を読めないようにするため）
+      - run: npm ci
+        working-directory: ./frontend
+
+      - run: npm run build
+        working-directory: ./frontend
+        env:
+          VITE_COGNITO_USER_POOL_ID: ${{ needs.cognito-config.outputs.user-pool-id }}
+          VITE_COGNITO_CLIENT_ID: ${{ needs.cognito-config.outputs.client-id }}
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload to S3 and invalidate CloudFront cache
+        run: |
+          # s3 スタックの出力から、S3 バケットと CloudFront の ID を取り出す
+          outputs=$(aws cloudformation describe-stacks --stack-name "$S3_STACK" \
+            --query 'Stacks[0].Outputs[?OutputKey==`BucketName` || OutputKey==`DistributionId`].[OutputKey,OutputValue]' \
+            --output text)
+          BUCKET=$(echo "$outputs" | awk '$1=="BucketName"{print $2}')
+          DISTRIBUTION_ID=$(echo "$outputs" | awk '$1=="DistributionId"{print $2}')
+
+          aws s3 sync frontend/dist "s3://$BUCKET" --delete
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"

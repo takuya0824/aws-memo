@@ -1,0 +1,99 @@
+name: Deploy backend
+
+# PR では backend/ を変えたときだけテストする。リリース PR（develop → main）は develop への PR で確認済みなので実行しない。
+# main への push ではテストのあとにデプロイする。変数 AWS_DEPLOY_ROLE_ARN がないときはデプロイをスキップする
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-backend.yml"
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-backend.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-1
+  ECR_REPOSITORY: aws-memo-backend
+  ECS_CLUSTER: aws-memo-cluster
+  ECS_SERVICE: aws-memo-service
+
+jobs:
+  test:
+    if: github.head_ref != 'develop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+        working-directory: ./backend
+
+      - run: pytest tests/ -v
+        working-directory: ./backend
+
+  deploy:
+    needs: test
+    # PR（ref が refs/pull/...）と main 以外での手動実行では、テストだけ行いデプロイしない
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    # リポジトリは公開していて、ログは誰でも読める。アカウント ID は変数 AWS_DEPLOY_ROLE_ARN や ECR の URL に含まれ、
+    # 変数はログで伏せられない。ID を Secret にも登録して参照すると、ログのどこに出ても *** に置き換わる（値は使わない）
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - name: Secret の AWS_ACCOUNT_ID が登録されているか確かめる
+        run: |
+          if [ -z "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::Secret の AWS_ACCOUNT_ID が未登録です。ログにアカウント ID が出るので、登録してから実行してください（README の「GitHub Actions の変数と Secret の設定」）"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ./backend
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+
+      - name: Roll out new image on ECS
+        run: |
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --force-new-deployment
+
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE"

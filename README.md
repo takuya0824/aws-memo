@@ -52,8 +52,8 @@ aws-memo/
 │   ├── s3.yml             # S3・CloudFront
 │   └── github-oidc.yml    # GitHub Actions 用の OIDC ロール
 ├── .github/workflows/
-│   ├── frontend.yml       # S3へのデプロイ
-│   ├── backend.yml        # ECR→ECSへのデプロイ
+│   ├── deploy-backend.yml   # テスト → ECR→ECSへのデプロイ
+│   ├── deploy-frontend.yml  # ビルド → S3へのデプロイ
 │   └── branch-policy.yml  # PR の向きとブランチ名の検査
 ├── docker-compose.yml     # ローカル開発環境
 ├── .env.example           # 環境変数サンプル
@@ -179,13 +179,13 @@ GitHub Actions は OIDC で IAM ロールを引き受けて AWS にデプロイ�
 
 | 名前 | 種類 | 説明 |
 |---|---|---|
-| `AWS_ROLE_ARN` | Variable | `infra/github-oidc.yml` のスタックの出力 `DeployRoleArn`（`arn:aws:iam::<account-id>:role/aws-memo-github-actions`）。未登録だとデプロイはスキップされる |
+| `AWS_DEPLOY_ROLE_ARN` | Variable | `infra/github-oidc.yml` のスタックの出力 `DeployRoleArn`（`arn:aws:iam::<account-id>:role/aws-memo-github-actions`）。未登録だとデプロイはスキップされる |
 | `AWS_ACCOUNT_ID` | Secret | AWS のアカウント ID。ワークフローでは値を使わず、ログで伏せるためだけに参照する |
 
-リポジトリは公開していて、Actions のログは誰でも読める。アカウント ID はロールの ARN・ECR の URL・S3 のバケット名に含まれ、変数の値はログで伏せられない。Secret に登録した値は、ログのどこに出ても（文字列の一部でも）`***` に置き換わる。`AWS_ROLE_ARN` だけを登録して `AWS_ACCOUNT_ID` を登録しないと、デプロイは最初に止まる。
+リポジトリは公開していて、Actions のログは誰でも読める。アカウント ID はロールの ARN・ECR の URL・S3 のバケット名に含まれ、変数の値はログで伏せられない。Secret に登録した値は、ログのどこに出ても（文字列の一部でも）`***` に置き換わる。`AWS_DEPLOY_ROLE_ARN` だけを登録して `AWS_ACCOUNT_ID` を登録しないと、デプロイは最初に止まる。
 
 ```bash
-gh variable set AWS_ROLE_ARN --body "$(aws cloudformation describe-stacks --stack-name aws-memo-github-oidc \
+gh variable set AWS_DEPLOY_ROLE_ARN --body "$(aws cloudformation describe-stacks --stack-name aws-memo-github-oidc \
   --region ap-northeast-1 --query "Stacks[0].Outputs[?OutputKey=='DeployRoleArn'].OutputValue" --output text)"
 aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
 ```
@@ -201,15 +201,17 @@ curl http://<alb-dns>/health
 
 ## CI/CD フロー
 
-作業ブランチ（`feature/*`・`fix/*`）から `develop` へ PR を出し、`develop` から `main` への PR でリリースする。`main` と `develop` へは PR 経由でしか入れられず、テストと `branch-policy` が通らない PR はマージできない（GitHub のルールセット）。
+作業ブランチ（`feature/*`・`fix/*`）から `develop` へ PR を出し、`develop` から `main` への PR でリリースする。`main` と `develop` へは PR 経由でしか入れられず、`branch-policy`（PR の向きとブランチ名の検査）が通らない PR はマージできない（GitHub のルールセット）。テストとビルドは必須にしておらず、成功を確かめてからマージする。
 
 | きっかけ | 実行される内容 |
 |---|---|
-| `main`・`develop` 向けの PR | バックエンドの pytest、フロントエンドのビルド（`frontend/` 配下の変更時）、PR の向きとブランチ名の検査 |
+| `develop` 向けの PR、`hotfix/*` → `main` の PR | `backend/` 配下の変更時はバックエンドの pytest、`frontend/` 配下の変更時はフロントエンドのビルド |
+| リリース PR（`develop` → `main`） | テストとビルドは実行しない（`develop` への PR で確認済み） |
+| すべての PR | PR の向きとブランチ名の検査 |
 | `main` への push（`backend/` 配下の変更） | pytest → ECR にイメージ push → ECS タスク更新 |
 | `main` への push（`frontend/` 配下の変更） | ビルド → S3 にビルド成果物を sync → CloudFront キャッシュ削除 |
 
-デプロイは手動実行もできる（`main` を選んだときだけ）。変数 `AWS_ROLE_ARN` がないとき、またはデプロイ先（ECS サービス・cognito と s3 のスタック）がないときは、デプロイをスキップする（AWS のスタックを削除しているあいだも、ワークフローは失敗しない）。
+デプロイは手動実行もできる（`main` を選んだときだけ）。変数 `AWS_DEPLOY_ROLE_ARN` がないときは、デプロイをスキップする。AWS のスタックを削除するときは、この変数も削除する（変数を残したままだと、デプロイ先がなくて失敗する）。
 
 > 現在は費用を止めるため AWS のリソースを削除しており、`main` への push でのデプロイはスキップされる。テストは AWS なしで実行できる。
 
