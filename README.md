@@ -49,7 +49,8 @@ aws-memo/
 │   ├── rds.yml            # RDS PostgreSQL
 │   ├── ecr.yml            # ECR リポジトリ
 │   ├── ecs.yml            # ECS Fargate・ALB
-│   └── s3.yml             # S3・CloudFront
+│   ├── s3.yml             # S3・CloudFront
+│   └── github-oidc.yml    # GitHub Actions 用の OIDC ロール
 ├── .github/workflows/
 │   ├── frontend.yml       # S3へのデプロイ
 │   ├── backend.yml        # ECR→ECSへのデプロイ
@@ -133,7 +134,13 @@ aws cloudformation deploy --template-file infra/ecs.yml --stack-name aws-memo-ec
 
 # 6. S3 + CloudFront
 aws cloudformation deploy --template-file infra/s3.yml --stack-name aws-memo-s3 --region ap-northeast-1
+
+# 7. GitHub Actions 用の OIDC ロール（ほかのスタックに依存しないので、いつ作ってもよい）
+aws cloudformation deploy --template-file infra/github-oidc.yml --stack-name aws-memo-github-oidc --region ap-northeast-1 \
+  --capabilities CAPABILITY_NAMED_IAM
 ```
+
+GitHub Actions が AWS にログインするための OIDC プロバイダー（`token.actions.githubusercontent.com`）は、AWS アカウントに 1 つしか作れない。ほかのプロジェクトですでに作っていると 7 が失敗するので、そのときは `infra/github-oidc.yml` を既存のものを参照する形に変える（テンプレートの冒頭のコメントを参照）。
 
 ### 3. バックエンドのビルド & デプロイ
 
@@ -166,21 +173,24 @@ aws s3 sync frontend/dist s3://<s3-bucket> --delete --region ap-northeast-1
 aws cloudfront create-invalidation --distribution-id <distribution-id> --paths "/*"
 ```
 
-### 5. GitHub Secrets の設定
+### 5. GitHub Actions の変数と Secret の設定
 
-リポジトリの **Settings → Secrets and variables → Actions** に登録する。
+GitHub Actions は OIDC で IAM ロールを引き受けて AWS にデプロイするので、アクセスキーは使わない。リポジトリの **Settings → Secrets and variables → Actions** に、ロールの ARN（Variables）とアカウント ID（Secrets）を登録する。ECR・ECS・S3・CloudFront・Cognito の値は、ワークフローが決まった名前とスタックの出力から取り出すので、登録しない。
 
-| Secret名 | 説明 |
-|---|---|
-| `AWS_ACCESS_KEY_ID` | AWS アクセスキー |
-| `AWS_SECRET_ACCESS_KEY` | AWS シークレットキー |
-| `COGNITO_USER_POOL_ID` | Cognito User Pool ID |
-| `COGNITO_CLIENT_ID` | Cognito Client ID |
-| `ECR_URI` | ECR リポジトリ URI |
-| `ECS_CLUSTER` | ECS クラスター名 |
-| `ECS_SERVICE` | ECS サービス名 |
-| `S3_BUCKET` | フロントエンド用 S3 バケット名 |
-| `CF_DISTRIBUTION_ID` | CloudFront ディストリビューション ID |
+| 名前 | 種類 | 説明 |
+|---|---|---|
+| `AWS_ROLE_ARN` | Variable | `infra/github-oidc.yml` のスタックの出力 `DeployRoleArn`（`arn:aws:iam::<account-id>:role/aws-memo-github-actions`）。未登録だとデプロイはスキップされる |
+| `AWS_ACCOUNT_ID` | Secret | AWS のアカウント ID。ワークフローでは値を使わず、ログで伏せるためだけに参照する |
+
+リポジトリは公開していて、Actions のログは誰でも読める。アカウント ID はロールの ARN・ECR の URL・S3 のバケット名に含まれ、変数の値はログで伏せられない。Secret に登録した値は、ログのどこに出ても（文字列の一部でも）`***` に置き換わる。`AWS_ROLE_ARN` だけを登録して `AWS_ACCOUNT_ID` を登録しないと、デプロイは最初に止まる。
+
+```bash
+gh variable set AWS_ROLE_ARN --body "$(aws cloudformation describe-stacks --stack-name aws-memo-github-oidc \
+  --region ap-northeast-1 --query "Stacks[0].Outputs[?OutputKey=='DeployRoleArn'].OutputValue" --output text)"
+aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
+```
+
+ロールを引き受けられるのは、このリポジトリの `main` ブランチで動くワークフローだけ。
 
 ### 動作確認
 
@@ -199,9 +209,9 @@ curl http://<alb-dns>/health
 | `main` への push（`backend/` 配下の変更） | pytest → ECR にイメージ push → ECS タスク更新 |
 | `main` への push（`frontend/` 配下の変更） | ビルド → S3 にビルド成果物を sync → CloudFront キャッシュ削除 |
 
-デプロイは手動実行もできる（`main` を選んだときだけ）。
+デプロイは手動実行もできる（`main` を選んだときだけ）。変数 `AWS_ROLE_ARN` がないとき、またはデプロイ先（ECS サービス・cognito と s3 のスタック）がないときは、デプロイをスキップする（AWS のスタックを削除しているあいだも、ワークフローは失敗しない）。
 
-> 現在は費用を止めるため AWS のリソースを削除しており、`main` への push でのデプロイは失敗する。テストは AWS なしで実行できる。
+> 現在は費用を止めるため AWS のリソースを削除しており、`main` への push でのデプロイはスキップされる。テストは AWS なしで実行できる。
 
 ## ライセンス
 

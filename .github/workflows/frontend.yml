@@ -17,8 +17,14 @@ on:
 permissions:
   contents: read
 
+env:
+  AWS_REGION: ap-northeast-1
+  COGNITO_STACK: aws-memo-cognito
+  S3_STACK: aws-memo-s3
+
 jobs:
-  deploy:
+  # ビルドできるかを確かめる（Cognito の ID は入れない）。PR ではここまで
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,29 +43,112 @@ jobs:
       - name: Build
         run: npm run build
         working-directory: frontend
-        env:
-          VITE_COGNITO_USER_POOL_ID: ${{ secrets.COGNITO_USER_POOL_ID }}
-          VITE_COGNITO_CLIENT_ID: ${{ secrets.COGNITO_CLIENT_ID }}
 
-      # ここから下はデプロイ。PR ではビルドの確認だけ行い、デプロイしない。手動実行でも main 以外はデプロイしない
-      - name: Configure AWS credentials
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+  # デプロイ先（OIDC のロールと cognito・s3 スタック）があるかを確かめ、ビルドに入れる Cognito の ID を取り出す。
+  # AWS のスタックを削除しているあいだは、デプロイを失敗させずにスキップする。
+  check-deploy-target:
+    needs: build
+    # PR ではビルドだけ行い、デプロイしない。手動実行でも main 以外はデプロイしない
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    # リポジトリは公開していて、ログは誰でも読める。アカウント ID は変数 AWS_ROLE_ARN やバケット名に含まれ、
+    # 変数はログで伏せられない。ID を Secret にも登録して参照すると、ログのどこに出ても *** に置き換わる（値は使わない）
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    # バケット名はアカウント ID を含むので、ジョブの出力にしない（Secret を含む出力は GitHub が捨てる）
+    outputs:
+      exists: ${{ steps.check.outputs.exists || 'false' }}
+      user-pool-id: ${{ steps.check.outputs.user-pool-id }}
+      client-id: ${{ steps.check.outputs.client-id }}
+    steps:
+      - name: Skip when the deploy role is not set
+        if: vars.AWS_ROLE_ARN == ''
+        run: echo "::notice::リポジトリの変数 AWS_ROLE_ARN がないため、デプロイをスキップする"
+
+      - name: Secret の AWS_ACCOUNT_ID が登録されているか確かめる
+        if: vars.AWS_ROLE_ARN != ''
+        run: |
+          if [ -z "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::Secret の AWS_ACCOUNT_ID が未登録です。ログにアカウント ID が出るので、登録してから実行してください（README の「GitHub Actions の変数と Secret の設定」）"
+            exit 1
+          fi
+
+      - if: vars.AWS_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ap-northeast-1
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
 
-      - name: Upload to S3
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      - id: check
+        if: vars.AWS_ROLE_ARN != ''
         run: |
-          aws s3 sync frontend/dist s3://${{ secrets.S3_BUCKET }} \
-            --delete \
-            --region ap-northeast-1
+          # 認証エラーなど、スタックがない以外のエラーはスキップせずに失敗させる
+          for stack in "$S3_STACK" "$COGNITO_STACK"; do
+            if ! aws cloudformation describe-stacks --stack-name "$stack" > /dev/null 2>err.txt; then
+              if grep -q "does not exist" err.txt; then
+                echo "::notice::スタック $stack がないため、デプロイをスキップする"
+                echo "exists=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              cat err.txt >&2
+              exit 1
+            fi
+          done
 
-      - name: Invalidate CloudFront cache
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+          outputs=$(aws cloudformation describe-stacks --stack-name "$COGNITO_STACK" \
+            --query 'Stacks[0].Outputs[?OutputKey==`UserPoolId` || OutputKey==`UserPoolClientId`].[OutputKey,OutputValue]' \
+            --output text)
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          echo "user-pool-id=$(echo "$outputs" | awk '$1=="UserPoolId"{print $2}')" >> "$GITHUB_OUTPUT"
+          echo "client-id=$(echo "$outputs" | awk '$1=="UserPoolClientId"{print $2}')" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: check-deploy-target
+    if: needs.check-deploy-target.outputs.exists == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }} # ログでアカウント ID を伏せるために参照する（値は使わない）
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      # ビルドは AWS にログインする前に済ませる（依存パッケージのスクリプトから、AWS の認証情報を読めないようにするため）
+      - name: Install dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Build
+        run: npm run build
+        working-directory: frontend
+        env:
+          VITE_COGNITO_USER_POOL_ID: ${{ needs.check-deploy-target.outputs.user-pool-id }}
+          VITE_COGNITO_CLIENT_ID: ${{ needs.check-deploy-target.outputs.client-id }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload to S3 and invalidate CloudFront cache
         run: |
-          aws cloudfront create-invalidation \
-            --distribution-id ${{ secrets.CF_DISTRIBUTION_ID }} \
-            --paths "/*"
+          # s3 スタックの出力から、S3 バケットと CloudFront の ID を取り出す
+          outputs=$(aws cloudformation describe-stacks --stack-name "$S3_STACK" \
+            --query 'Stacks[0].Outputs[?OutputKey==`BucketName` || OutputKey==`DistributionId`].[OutputKey,OutputValue]' \
+            --output text)
+          BUCKET=$(echo "$outputs" | awk '$1=="BucketName"{print $2}')
+          DISTRIBUTION_ID=$(echo "$outputs" | awk '$1=="DistributionId"{print $2}')
+
+          aws s3 sync frontend/dist "s3://$BUCKET" --delete
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
